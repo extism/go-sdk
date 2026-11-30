@@ -3,7 +3,7 @@ package extism
 import (
 	"context"
 
-	"github.com/wazero/wazero/api"
+	"github.com/tetratelabs/wazero/api"
 )
 
 // TODO: test runtime initialization for WASI and Haskell
