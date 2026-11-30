@@ -13,8 +13,8 @@ import (
 
 	// TODO: is there a better package for this?
 	"github.com/gobwas/glob"
-	"github.com/tetratelabs/wazero"
-	"github.com/tetratelabs/wazero/api"
+	"github.com/wazero/wazero"
+	"github.com/wazero/wazero/api"
 )
 
 type ValueType = byte
