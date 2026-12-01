@@ -283,12 +283,14 @@ func createModuleWrapper(ctx context.Context, rt wazero.Runtime, name string, co
 			}
 
 			// Forward the call to the actual module instance
-			fn := actualModule.ExportedFunction(exportName)
+			fn, kept := plugin.function(actualModule, funcKey{module: name, name: exportName})
 			if fn == nil {
 				panic(fmt.Sprintf("function %s not found in module %s", exportName, name))
 			}
 
+			kept.enter()
 			err := fn.CallWithStack(callCtx, stack)
+			kept.leave()
 			if err != nil {
 				panic(err)
 			}

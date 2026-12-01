@@ -129,6 +129,77 @@ type Plugin struct {
 	guestRuntime         guestRuntime
 	Adapter              *observe.AdapterBase
 	traceCtx             *observe.TraceCtx
+
+	// kernel and funcs hold the wazero functions this instance has already
+	// called. Every ExportedFunction lookup makes wazero build a new function
+	// with a call stack of its own, so each one is looked up once and kept.
+	// A Plugin is not safe for concurrent use, so neither needs a lock.
+	kernel [kernelFnCount]api.Function
+	funcs  map[funcKey]*keptFunc
+}
+
+// funcKey names an exported function of one of the plugin's modules. module is
+// empty for the main module.
+type funcKey struct {
+	module, name string
+}
+
+// keptFunc is a wazero function kept for reuse. wazero does not allow an
+// api.Function to be called again before its previous call has returned, so
+// busy is set while the function is on the stack.
+type keptFunc struct {
+	fn   api.Function
+	busy bool
+}
+
+func (k *keptFunc) enter() {
+	if k != nil {
+		k.busy = true
+	}
+}
+
+func (k *keptFunc) leave() {
+	if k != nil {
+		k.busy = false
+	}
+}
+
+// function returns the export of mod named by key, or nil if there is none.
+// The caller must call enter on the second result before calling the function
+// and leave once it has returned.
+//
+// The function is normally the kept one. If that one is running right now,
+// because a host function called back into the plugin, the caller gets a
+// function of its own instead and the second result is nil.
+func (p *Plugin) function(mod api.Module, key funcKey) (api.Function, *keptFunc) {
+	k := p.funcs[key]
+	if k == nil {
+		fn := mod.ExportedFunction(key.name)
+		if fn == nil {
+			return nil, nil
+		}
+		if p.funcs == nil {
+			p.funcs = make(map[funcKey]*keptFunc)
+		}
+		k = &keptFunc{fn: fn}
+		p.funcs[key] = k
+	}
+	if k.busy {
+		return mod.ExportedFunction(key.name), nil
+	}
+	return k.fn, k
+}
+
+// kernelFunc returns a function of the extism kernel. The kernel imports
+// nothing, so its functions never call back into the host and are never
+// re-entered.
+func (p *Plugin) kernelFunc(i kernelFn) api.Function {
+	if f := p.kernel[i]; f != nil {
+		return f
+	}
+	f := p.extism.ExportedFunction(kernelFnNames[i])
+	p.kernel[i] = f
+	return f
 }
 
 func logStd(level LogLevel, message string) {
@@ -369,18 +440,18 @@ func (p *Plugin) SetInput(data []byte) (uint64, error) {
 
 // SetInputWithContext sets the input data for the plugin to be used in the next WebAssembly function call.
 func (p *Plugin) SetInputWithContext(ctx context.Context, data []byte) (uint64, error) {
-	_, err := p.extism.ExportedFunction("reset").Call(ctx)
+	_, err := p.kernelFunc(kernelReset).Call(ctx)
 	if err != nil {
 		fmt.Println(err)
 		return 0, errors.New("reset")
 	}
 
-	ptr, err := p.extism.ExportedFunction("alloc").Call(ctx, uint64(len(data)))
+	ptr, err := p.kernelFunc(kernelAlloc).Call(ctx, uint64(len(data)))
 	if err != nil {
 		return 0, err
 	}
 	p.Memory().Write(uint32(ptr[0]), data)
-	p.extism.ExportedFunction("input_set").Call(ctx, ptr[0], uint64(len(data)))
+	p.kernelFunc(kernelInputSet).Call(ctx, ptr[0], uint64(len(data)))
 	return ptr[0], nil
 }
 
@@ -391,12 +462,12 @@ func (p *Plugin) GetOutput() ([]byte, error) {
 
 // GetOutputWithContext retrieves the output data from the last WebAssembly function call.
 func (p *Plugin) GetOutputWithContext(ctx context.Context) ([]byte, error) {
-	outputOffs, err := p.extism.ExportedFunction("output_offset").Call(ctx)
+	outputOffs, err := p.kernelFunc(kernelOutputOffset).Call(ctx)
 	if err != nil {
 		return []byte{}, err
 	}
 
-	outputLen, err := p.extism.ExportedFunction("output_length").Call(ctx)
+	outputLen, err := p.kernelFunc(kernelOutputLength).Call(ctx)
 	if err != nil {
 		return []byte{}, err
 	}
@@ -421,7 +492,7 @@ func (p *Plugin) GetError() string {
 
 // GetErrorWithContext retrieves the error message from the last WebAssembly function call.
 func (p *Plugin) GetErrorWithContext(ctx context.Context) string {
-	errOffs, err := p.extism.ExportedFunction("error_get").Call(ctx)
+	errOffs, err := p.kernelFunc(kernelErrorGet).Call(ctx)
 	if err != nil {
 		return ""
 	}
@@ -430,7 +501,7 @@ func (p *Plugin) GetErrorWithContext(ctx context.Context) string {
 		return ""
 	}
 
-	errLen, err := p.extism.ExportedFunction("length").Call(ctx, errOffs[0])
+	errLen, err := p.kernelFunc(kernelLength).Call(ctx, errOffs[0])
 	if err != nil {
 		return ""
 	}
@@ -441,7 +512,8 @@ func (p *Plugin) GetErrorWithContext(ctx context.Context) string {
 
 // FunctionExists returns true when the named function is present in the plugin's main Module
 func (p *Plugin) FunctionExists(name string) bool {
-	return p.mainModule.ExportedFunction(name) != nil
+	f, _ := p.function(p.mainModule, funcKey{name: name})
+	return f != nil
 }
 
 // Call a function by name with the given input, returning the output
@@ -471,7 +543,7 @@ func (p *Plugin) CallWithContext(ctx context.Context, name string, data []byte) 
 
 	ctx = context.WithValue(ctx, InputOffsetKey("inputOffset"), intputOffset)
 
-	var f = p.mainModule.ExportedFunction(name)
+	f, kept := p.function(p.mainModule, funcKey{name: name})
 
 	if f == nil {
 		return 1, []byte{}, fmt.Errorf("unknown function: %s", name)
@@ -490,7 +562,9 @@ func (p *Plugin) CallWithContext(ctx context.Context, name string, data []byte) 
 
 	p.Logf(LogLevelDebug, "Calling function : %v", name)
 
+	kept.enter()
 	res, err := f.Call(ctx)
+	kept.leave()
 
 	if p.traceCtx != nil {
 		defer p.traceCtx.Finish()

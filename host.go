@@ -129,7 +129,7 @@ func (p *CurrentPlugin) Alloc(n uint64) (uint64, error) {
 
 // Alloc a new memory block of the given length, returning its offset
 func (p *CurrentPlugin) AllocWithContext(ctx context.Context, n uint64) (uint64, error) {
-	out, err := p.plugin.extism.ExportedFunction("alloc").Call(ctx, uint64(n))
+	out, err := p.plugin.kernelFunc(kernelAlloc).Call(ctx, uint64(n))
 	if err != nil {
 		return 0, err
 	} else if len(out) != 1 {
@@ -146,7 +146,7 @@ func (p *CurrentPlugin) Free(offset uint64) error {
 
 // Free the memory block specified by the given offset
 func (p *CurrentPlugin) FreeWithContext(ctx context.Context, offset uint64) error {
-	_, err := p.plugin.extism.ExportedFunction("free").Call(ctx, uint64(offset))
+	_, err := p.plugin.kernelFunc(kernelFree).Call(ctx, uint64(offset))
 	if err != nil {
 		return err
 	}
@@ -161,7 +161,7 @@ func (p *CurrentPlugin) Length(offs uint64) (uint64, error) {
 
 // Length returns the number of bytes allocated at the specified offset
 func (p *CurrentPlugin) LengthWithContext(ctx context.Context, offs uint64) (uint64, error) {
-	out, err := p.plugin.extism.ExportedFunction("length").Call(ctx, uint64(offs))
+	out, err := p.plugin.kernelFunc(kernelLength).Call(ctx, uint64(offs))
 	if err != nil {
 		return 0, err
 	} else if len(out) != 1 {
@@ -248,12 +248,60 @@ func defineCustomHostFunctions(builder wazero.HostModuleBuilder, funcs []HostFun
 	}
 }
 
+// kernelFn names a function of the extism kernel, as an index into
+// Plugin.kernel.
+type kernelFn int
+
+const (
+	kernelAlloc kernelFn = iota
+	kernelFree
+	kernelLoadU8
+	kernelInputLoadU8
+	kernelStoreU64
+	kernelStoreU8
+	kernelInputSet
+	kernelOutputSet
+	kernelInputLength
+	kernelInputOffset
+	kernelOutputLength
+	kernelOutputOffset
+	kernelLength
+	kernelLengthUnsafe
+	kernelReset
+	kernelErrorSet
+	kernelErrorGet
+	kernelMemoryBytes
+	kernelFnCount
+)
+
+var kernelFnNames = [kernelFnCount]string{
+	kernelAlloc:        "alloc",
+	kernelFree:         "free",
+	kernelLoadU8:       "load_u8",
+	kernelInputLoadU8:  "input_load_u8",
+	kernelStoreU64:     "store_u64",
+	kernelStoreU8:      "store_u8",
+	kernelInputSet:     "input_set",
+	kernelOutputSet:    "output_set",
+	kernelInputLength:  "input_length",
+	kernelInputOffset:  "input_offset",
+	kernelOutputLength: "output_length",
+	kernelOutputOffset: "output_offset",
+	kernelLength:       "length",
+	kernelLengthUnsafe: "length_unsafe",
+	kernelReset:        "reset",
+	kernelErrorSet:     "error_set",
+	kernelErrorGet:     "error_get",
+	kernelMemoryBytes:  "memory_bytes",
+}
+
 func instantiateEnvModule(ctx context.Context, rt wazero.Runtime) (api.Module, error) {
 	builder := rt.NewHostModuleBuilder("extism:host/env")
 
 	// A wrapper that creates allows calls from guest -> go host -> extism kernel wasm
 	// See https://github.com/extism/proposals/blob/main/EIP-007-extism-runtime-kernel.md.
-	extismFunc := func(name string, params []ValueType, results []ValueType) {
+	extismFunc := func(fn kernelFn, params []ValueType, results []ValueType) {
+		name := kernelFnNames[fn]
 		builder.
 			NewFunctionBuilder().
 			WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, m api.Module, stack []uint64) {
@@ -262,7 +310,14 @@ func instantiateEnvModule(ctx context.Context, rt wazero.Runtime) (api.Module, e
 					panic("Invalid context, `extism` key not found")
 				}
 
-				f := extism.ExportedFunction(name)
+				// Guest memory access comes through here a byte or a word at
+				// a time, so use the function the calling plugin has kept.
+				var f api.Function
+				if p, ok := ctx.Value(PluginCtxKey("plugin")).(*Plugin); ok && p.extism == extism {
+					f = p.kernelFunc(fn)
+				} else {
+					f = extism.ExportedFunction(name)
+				}
 				if f == nil {
 					panic(fmt.Errorf("function %q not found in extism:host", name))
 				}
@@ -275,24 +330,24 @@ func instantiateEnvModule(ctx context.Context, rt wazero.Runtime) (api.Module, e
 			Export(name)
 	}
 
-	extismFunc("alloc", []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64})
-	extismFunc("free", []ValueType{ValueTypeI64}, []ValueType{})
-	extismFunc("load_u8", []ValueType{ValueTypeI64}, []ValueType{ValueTypeI32})
-	extismFunc("input_load_u8", []ValueType{ValueTypeI64}, []ValueType{ValueTypeI32})
-	extismFunc("store_u64", []ValueType{ValueTypeI64, ValueTypeI64}, []ValueType{})
-	extismFunc("store_u8", []ValueType{ValueTypeI64, ValueTypeI32}, []ValueType{})
-	extismFunc("input_set", []ValueType{ValueTypeI64, ValueTypeI64}, []ValueType{})
-	extismFunc("output_set", []ValueType{ValueTypeI64, ValueTypeI64}, []ValueType{})
-	extismFunc("input_length", []ValueType{}, []ValueType{ValueTypeI64})
-	extismFunc("input_offset", []ValueType{}, []ValueType{ValueTypeI64})
-	extismFunc("output_length", []ValueType{}, []ValueType{ValueTypeI64})
-	extismFunc("output_offset", []ValueType{}, []ValueType{ValueTypeI64})
-	extismFunc("length", []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64})
-	extismFunc("length_unsafe", []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64})
-	extismFunc("reset", []ValueType{}, []ValueType{})
-	extismFunc("error_set", []ValueType{ValueTypeI64}, []ValueType{})
-	extismFunc("error_get", []ValueType{}, []ValueType{ValueTypeI64})
-	extismFunc("memory_bytes", []ValueType{}, []ValueType{ValueTypeI64})
+	extismFunc(kernelAlloc, []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64})
+	extismFunc(kernelFree, []ValueType{ValueTypeI64}, []ValueType{})
+	extismFunc(kernelLoadU8, []ValueType{ValueTypeI64}, []ValueType{ValueTypeI32})
+	extismFunc(kernelInputLoadU8, []ValueType{ValueTypeI64}, []ValueType{ValueTypeI32})
+	extismFunc(kernelStoreU64, []ValueType{ValueTypeI64, ValueTypeI64}, []ValueType{})
+	extismFunc(kernelStoreU8, []ValueType{ValueTypeI64, ValueTypeI32}, []ValueType{})
+	extismFunc(kernelInputSet, []ValueType{ValueTypeI64, ValueTypeI64}, []ValueType{})
+	extismFunc(kernelOutputSet, []ValueType{ValueTypeI64, ValueTypeI64}, []ValueType{})
+	extismFunc(kernelInputLength, []ValueType{}, []ValueType{ValueTypeI64})
+	extismFunc(kernelInputOffset, []ValueType{}, []ValueType{ValueTypeI64})
+	extismFunc(kernelOutputLength, []ValueType{}, []ValueType{ValueTypeI64})
+	extismFunc(kernelOutputOffset, []ValueType{}, []ValueType{ValueTypeI64})
+	extismFunc(kernelLength, []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64})
+	extismFunc(kernelLengthUnsafe, []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64})
+	extismFunc(kernelReset, []ValueType{}, []ValueType{})
+	extismFunc(kernelErrorSet, []ValueType{ValueTypeI64}, []ValueType{})
+	extismFunc(kernelErrorGet, []ValueType{}, []ValueType{ValueTypeI64})
+	extismFunc(kernelMemoryBytes, []ValueType{}, []ValueType{ValueTypeI64})
 
 	builder.NewFunctionBuilder().
 		WithGoModuleFunction(api.GoModuleFunc(api.GoModuleFunc(inputLoad_u64)), []ValueType{ValueTypeI64}, []ValueType{ValueTypeI64}).
