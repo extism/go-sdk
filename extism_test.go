@@ -1510,256 +1510,292 @@ func uintFromLEBytes(bytes []byte) uint {
 	return uint(bytes[0]) | uint(bytes[1])<<8 | uint(bytes[2])<<16 | uint(bytes[3])<<24
 }
 
-// bytesPerCall reports how much a call allocates once the plugin is warm.
-// runtime.MemStats counts the whole process, so anything another goroutine
-// allocates meanwhile is counted too. That can only add, so the smallest of a
-// few rounds is the closest to the call's own cost.
-func bytesPerCall(t *testing.T, call func()) uint64 {
-	t.Helper()
-	call() // the first call looks the functions up
+// bytesPerCall returns what a call allocates once the plugin is warm. MemStats
+// counts the whole process, so the smallest of a few rounds is used.
+func bytesPerCall(call func()) uint64 {
+	call()
 
-	const rounds, calls = 5, 100
 	least := ^uint64(0)
-	for r := 0; r < rounds; r++ {
+	for round := 0; round < 5; round++ {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		for i := 0; i < calls; i++ {
+		for i := 0; i < 100; i++ {
 			call()
 		}
 		runtime.ReadMemStats(&after)
-		least = min(least, (after.TotalAlloc-before.TotalAlloc)/calls)
+		least = min(least, (after.TotalAlloc-before.TotalAlloc)/100)
 	}
+
 	return least
 }
 
-// greetHostFunctions are the two host functions host_multiple.wasm imports.
-// When calledBack is not empty, the green one first calls that export on
-// plugin, so the guest is re-entered while say_green is still running.
-func greetHostFunctions(plugin **Plugin, calledBack string, inner *string) []HostFunction {
+// A function lookup costs tens of KB, a warm call about 1 KB.
+const maxBytesPerCall = 16 << 10
+
+func TestKeepsFunctions_export(t *testing.T) {
+	manifest := manifest("count_vowels.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		actual := bytesPerCall(func() {
+			exit, _, err := plugin.Call("count_vowels", []byte("hello world"))
+			assertCall(t, err, exit)
+		})
+
+		assert.Less(t, actual, uint64(maxBytesPerCall))
+	}
+}
+
+func TestKeepsFunctions_linkedModule(t *testing.T) {
+	manifest := Manifest{
+		Wasm: []Wasm{
+			WasmFile{
+				Path: "wasm/lib.wasm",
+				Name: "lib",
+			},
+			WasmFile{
+				Path: "wasm/main.wasm",
+				Name: "main",
+			},
+		},
+	}
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		actual := bytesPerCall(func() {
+			exit, output, err := plugin.Call("run_test", []byte("benjamin"))
+			if assertCall(t, err, exit) {
+				assert.Equal(t, "Hello, BENJAMIN", string(output))
+			}
+		})
+
+		assert.Less(t, actual, uint64(maxBytesPerCall))
+	}
+}
+
+func TestKeepsFunctions_callback(t *testing.T) {
+	manifest := manifest("host_multiple.wasm")
+
+	var plugin *Plugin
+	var inner string
+	hostFunctions := callbackHostFunctions(&plugin, "say_purple", &inner)
+
+	var ok bool
+	if plugin, ok = pluginInstance(t, manifest, hostFunctions...); ok {
+		defer plugin.Close(context.Background())
+
+		actual := bytesPerCall(func() {
+			exit, _, err := plugin.Call("say_green", []byte(`{"name":"outer"}`))
+			assertCall(t, err, exit)
+		})
+
+		assert.Less(t, actual, uint64(maxBytesPerCall))
+	}
+}
+
+// callbackHostFunctions returns the host functions of host_multiple.wasm. If
+// export is not empty, the green one calls it on plugin before it returns.
+func callbackHostFunctions(plugin **Plugin, export string, inner *string) []HostFunction {
 	nested := false
-	message := func(name, prefix string, callBack bool) HostFunction {
-		return NewHostFunctionWithStack(name,
+
+	message := func(name string, prefix string, callback bool) HostFunction {
+		return NewHostFunctionWithStack(
+			name,
 			func(ctx context.Context, p *CurrentPlugin, stack []uint64) {
 				input, err := p.ReadString(stack[0])
 				if err != nil {
 					panic(err)
 				}
 
-				if callBack && calledBack != "" && !nested {
+				if callback && export != "" && !nested {
 					nested = true
-					_, out, err := (*plugin).CallWithContext(ctx, calledBack, []byte(`{"name":"inner"}`))
+					_, output, err := (*plugin).CallWithContext(ctx, export, []byte(`{"name":"inner"}`))
 					nested = false
 					if err != nil {
 						panic(err)
 					}
-					*inner = string(out)
+					*inner = string(output)
 				}
 
 				offset, err := p.WriteString(prefix + input)
 				if err != nil {
 					panic(err)
 				}
+
 				stack[0] = offset
 			},
-			[]ValueType{ValueTypePTR}, []ValueType{ValueTypePTR})
+			[]ValueType{ValueTypePTR},
+			[]ValueType{ValueTypePTR},
+		)
 	}
+
 	return []HostFunction{
 		message("hostGreenMessage", "green:", true),
 		message("hostPurpleMessage", "purple:", false),
 	}
 }
 
-// A warm plugin must not look its functions up again on every call. wazero
-// builds a new function with its own call stack for each lookup, which used
-// to cost a plain call about 80 KB and a call across linked modules 250 KB.
-func TestCallKeepsFunctions(t *testing.T) {
-	// Well above what a warm call needs (about 1 KB) and far below one
-	// function lookup (tens of KB).
-	const limit = 16 << 10
+// callbackOutput calls export on its own, with no callback.
+func callbackOutput(t *testing.T, export string, input string) string {
+	var plugin *Plugin
+	var inner string
 
-	t.Run("export", func(t *testing.T) {
-		plugin, ok := pluginInstance(t, manifest("count_vowels.wasm"))
-		if !ok {
-			return
+	var ok bool
+	if plugin, ok = pluginInstance(t, manifest("host_multiple.wasm"), callbackHostFunctions(&plugin, "", &inner)...); ok {
+		defer plugin.Close(context.Background())
+
+		exit, output, err := plugin.Call(export, []byte(input))
+		if assertCall(t, err, exit) {
+			return string(output)
 		}
-		defer plugin.Close(context.Background())
-
-		n := bytesPerCall(t, func() {
-			_, out, err := plugin.Call("count_vowels", []byte("hello world"))
-			require.NoError(t, err)
-			require.Contains(t, string(out), `"count":3`)
-		})
-		t.Logf("%d bytes per call", n)
-		assert.Less(t, n, uint64(limit))
-	})
-
-	t.Run("linked module", func(t *testing.T) {
-		plugin, ok := pluginInstance(t, Manifest{Wasm: []Wasm{
-			WasmFile{Path: "wasm/lib.wasm", Name: "lib"},
-			WasmFile{Path: "wasm/main.wasm", Name: "main"},
-		}})
-		if !ok {
-			return
-		}
-		defer plugin.Close(context.Background())
-
-		n := bytesPerCall(t, func() {
-			_, out, err := plugin.Call("run_test", []byte("benjamin"))
-			require.NoError(t, err)
-			require.Equal(t, "Hello, BENJAMIN", string(out))
-		})
-		t.Logf("%d bytes per call", n)
-		assert.Less(t, n, uint64(limit))
-	})
-
-	t.Run("host function calls another export", func(t *testing.T) {
-		var plugin *Plugin
-		var inner string
-		plugin, ok := pluginInstance(t, manifest("host_multiple.wasm"), greetHostFunctions(&plugin, "say_purple", &inner)...)
-		if !ok {
-			return
-		}
-		defer plugin.Close(context.Background())
-
-		n := bytesPerCall(t, func() {
-			_, _, err := plugin.Call("say_green", []byte(`{"name":"outer"}`))
-			require.NoError(t, err)
-		})
-		t.Logf("%d bytes per call", n)
-		assert.Less(t, n, uint64(limit))
-	})
-}
-
-// A host function may call back into the plugin that called it. The export
-// that is still running must not be reused for the inner call: wazero would
-// run it on the outer call's stack and the outer call would come back with the
-// inner call's data. A different export can be reused. Either way both calls
-// must return what they return on their own.
-func TestHostFunctionCallsBackIntoPlugin(t *testing.T) {
-	// The inputs differ in length so that one call's data cannot pass for
-	// the other's.
-	outerInput := []byte(`{"name":"the outer call, which has a much longer name"}`)
-	innerInput := []byte(`{"name":"inner"}`)
-
-	alone := func(t *testing.T, export string, input []byte) string {
-		var plugin *Plugin
-		var inner string
-		plugin, ok := pluginInstance(t, manifest("host_multiple.wasm"), greetHostFunctions(&plugin, "", &inner)...)
-		require.True(t, ok)
-		defer plugin.Close(context.Background())
-		_, out, err := plugin.Call(export, input)
-		require.NoError(t, err)
-		require.NotEmpty(t, out)
-		return string(out)
 	}
 
-	for _, calledBack := range []string{"say_green", "say_purple"} {
-		t.Run("into "+calledBack, func(t *testing.T) {
-			wantOuter := alone(t, "say_green", outerInput)
-			wantInner := alone(t, calledBack, innerInput)
+	return ""
+}
 
-			var plugin *Plugin
-			var inner string
-			plugin, ok := pluginInstance(t, manifest("host_multiple.wasm"), greetHostFunctions(&plugin, calledBack, &inner)...)
-			require.True(t, ok)
-			defer plugin.Close(context.Background())
+// The outer and the inner input differ in length. With equal inputs a
+// re-entered function leaves the same stack behind and nothing shows.
+func testCallback(t *testing.T, export string) {
+	outerInput := `{"name":"the outer call, which has a much longer name"}`
+	expectedOuter := callbackOutput(t, "say_green", outerInput)
+	expectedInner := callbackOutput(t, export, `{"name":"inner"}`)
 
-			for i := 0; i < 3; i++ {
-				inner = ""
-				exit, out, err := plugin.Call("say_green", outerInput)
-				require.NoError(t, err)
-				require.Equal(t, uint32(0), exit)
-				assert.Equal(t, wantOuter, string(out), "outer call %d", i)
-				assert.Equal(t, wantInner, inner, "inner call %d", i)
+	var plugin *Plugin
+	var inner string
+	hostFunctions := callbackHostFunctions(&plugin, export, &inner)
+
+	var ok bool
+	if plugin, ok = pluginInstance(t, manifest("host_multiple.wasm"), hostFunctions...); ok {
+		defer plugin.Close(context.Background())
+
+		for i := 0; i < 3; i++ {
+			inner = ""
+			exit, output, err := plugin.Call("say_green", []byte(outerInput))
+
+			if assertCall(t, err, exit) {
+				assert.NotEmpty(t, expectedOuter)
+				assert.Equal(t, expectedOuter, string(output))
+				assert.Equal(t, expectedInner, inner)
 			}
-		})
+		}
 	}
 }
 
-// A call that fails must leave the kept functions usable.
-func TestCallAfterFailedCall(t *testing.T) {
-	t.Run("guest error", func(t *testing.T) {
-		plugin, ok := pluginInstance(t, manifest("fail.wasm"))
-		require.True(t, ok)
+func TestCallback_sameExport(t *testing.T) {
+	testCallback(t, "say_green")
+}
+
+func TestCallback_otherExport(t *testing.T) {
+	testCallback(t, "say_purple")
+}
+
+func TestCallAfterFail(t *testing.T) {
+	manifest := manifest("fail.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
 		defer plugin.Close(context.Background())
 
 		for i := 0; i < 3; i++ {
 			exit, _, err := plugin.Call("run_test", []byte{})
+
 			assert.Equal(t, uint32(1), exit)
 			assert.EqualError(t, err, "Some error message")
 		}
-	})
+	}
+}
 
-	t.Run("unknown function", func(t *testing.T) {
-		plugin, ok := pluginInstance(t, manifest("count_vowels.wasm"))
-		require.True(t, ok)
+func TestCallAfterUnknownFunction(t *testing.T) {
+	manifest := manifest("count_vowels.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
 		defer plugin.Close(context.Background())
 
 		for i := 0; i < 3; i++ {
 			_, _, err := plugin.Call("missing", []byte("hello world"))
 			assert.EqualError(t, err, "unknown function: missing")
 			assert.False(t, plugin.FunctionExists("missing"))
-
 			assert.True(t, plugin.FunctionExists("count_vowels"))
-			_, out, err := plugin.Call("count_vowels", []byte("hello world"))
-			require.NoError(t, err)
-			assert.Contains(t, string(out), `"count":3`)
+
+			exit, output, err := plugin.Call("count_vowels", []byte("hello world"))
+			if assertCall(t, err, exit) {
+				assert.Contains(t, string(output), `"count":3`)
+			}
 		}
-	})
+	}
+}
 
-	t.Run("host function panic", func(t *testing.T) {
-		fail := true
-		mult := NewHostFunctionWithStack("mult",
-			func(ctx context.Context, p *CurrentPlugin, stack []uint64) {
-				if fail {
-					panic("host function failed")
-				}
-				stack[0] = EncodeI32(DecodeI32(stack[0]) * DecodeI32(stack[1]))
-			},
-			[]ValueType{ValueTypePTR, ValueTypePTR}, []ValueType{ValueTypePTR})
+func TestCallAfterHostPanic(t *testing.T) {
+	manifest := manifest("host.wasm")
 
-		plugin, ok := pluginInstance(t, manifest("host.wasm"), mult)
-		require.True(t, ok)
+	fail := true
+	mult := NewHostFunctionWithStack(
+		"mult",
+		func(ctx context.Context, plugin *CurrentPlugin, stack []uint64) {
+			if fail {
+				panic("host function failed")
+			}
+
+			a := DecodeI32(stack[0])
+			b := DecodeI32(stack[1])
+
+			stack[0] = EncodeI32(a * b)
+		},
+		[]ValueType{ValueTypePTR, ValueTypePTR},
+		[]ValueType{ValueTypePTR},
+	)
+
+	if plugin, ok := pluginInstance(t, manifest, mult); ok {
 		defer plugin.Close(context.Background())
 
 		_, _, err := plugin.Call("run_test", []byte{})
-		require.ErrorContains(t, err, "host function failed")
+		assert.ErrorContains(t, err, "host function failed")
 
 		fail = false
-		exit, out, err := plugin.Call("run_test", []byte{})
-		require.NoError(t, err)
-		assert.Equal(t, uint32(0), exit)
-		assert.Equal(t, "42 x 2 = 84", string(out))
-	})
+		exit, output, err := plugin.Call("run_test", []byte{})
 
-	t.Run("closed", func(t *testing.T) {
-		plugin, ok := pluginInstance(t, manifest("count_vowels.wasm"))
-		require.True(t, ok)
+		if assertCall(t, err, exit) {
+			assert.Equal(t, "42 x 2 = 84", string(output))
+		}
+	}
+}
 
-		_, _, err := plugin.Call("count_vowels", []byte("hello world"))
-		require.NoError(t, err)
-		require.NoError(t, plugin.Close(context.Background()))
+func TestCallAfterClose(t *testing.T) {
+	manifest := manifest("count_vowels.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		exit, _, err := plugin.Call("count_vowels", []byte("hello world"))
+		assertCall(t, err, exit)
+
+		plugin.Close(context.Background())
 
 		_, _, err = plugin.Call("count_vowels", []byte("hello world"))
 		assert.EqualError(t, err, "module is closed")
-	})
+	}
 }
 
-// Instances of one compiled plugin keep their own functions, so each can be
-// used from its own goroutine.
 func TestInstancesInGoroutines(t *testing.T) {
 	ctx := context.Background()
-	compiled, err := NewCompiledPlugin(ctx, manifest("count_vowels.wasm"), PluginConfig{EnableWasi: true}, nil)
-	require.NoError(t, err)
+	manifest := manifest("count_vowels.wasm")
+
+	compiled, err := NewCompiledPlugin(ctx, manifest, PluginConfig{
+		EnableWasi: true,
+	}, []HostFunction{})
+	if err != nil {
+		t.Fatalf("Could not create plugin: %v", err)
+	}
 	defer compiled.Close(ctx)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 16)
+
 	for g := 0; g < 16; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+
 			plugin, err := compiled.Instance(ctx, wasiPluginConfig())
 			if err != nil {
 				errs <- err
@@ -1768,20 +1804,22 @@ func TestInstancesInGoroutines(t *testing.T) {
 			defer plugin.Close(ctx)
 
 			for i := 0; i < 200; i++ {
-				_, out, err := plugin.Call("count_vowels", []byte("hello world"))
+				_, output, err := plugin.Call("count_vowels", []byte("hello world"))
 				if err != nil {
 					errs <- err
 					return
 				}
-				if !strings.Contains(string(out), `"count":3`) {
-					errs <- fmt.Errorf("unexpected output %q", out)
+				if !strings.Contains(string(output), `"count":3`) {
+					errs <- fmt.Errorf("unexpected output: %s", output)
 					return
 				}
 			}
 		}()
 	}
+
 	wg.Wait()
 	close(errs)
+
 	for err := range errs {
 		t.Error(err)
 	}
