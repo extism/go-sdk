@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1507,4 +1508,319 @@ func uintToLEBytes(num uint) []byte {
 
 func uintFromLEBytes(bytes []byte) uint {
 	return uint(bytes[0]) | uint(bytes[1])<<8 | uint(bytes[2])<<16 | uint(bytes[3])<<24
+}
+
+// bytesPerCall returns what a call allocates once the plugin is warm. MemStats
+// counts the whole process, so the smallest of a few rounds is used.
+func bytesPerCall(call func()) uint64 {
+	call()
+
+	least := ^uint64(0)
+	for round := 0; round < 5; round++ {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		for i := 0; i < 100; i++ {
+			call()
+		}
+		runtime.ReadMemStats(&after)
+		least = min(least, (after.TotalAlloc-before.TotalAlloc)/100)
+	}
+
+	return least
+}
+
+// A function lookup costs tens of KB, a warm call about 1 KB.
+const maxBytesPerCall = 16 << 10
+
+func TestKeepsFunctions_export(t *testing.T) {
+	manifest := manifest("count_vowels.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		actual := bytesPerCall(func() {
+			exit, _, err := plugin.Call("count_vowels", []byte("hello world"))
+			assertCall(t, err, exit)
+		})
+
+		assert.Less(t, actual, uint64(maxBytesPerCall))
+	}
+}
+
+func TestKeepsFunctions_linkedModule(t *testing.T) {
+	manifest := Manifest{
+		Wasm: []Wasm{
+			WasmFile{
+				Path: "wasm/lib.wasm",
+				Name: "lib",
+			},
+			WasmFile{
+				Path: "wasm/main.wasm",
+				Name: "main",
+			},
+		},
+	}
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		actual := bytesPerCall(func() {
+			exit, output, err := plugin.Call("run_test", []byte("benjamin"))
+			if assertCall(t, err, exit) {
+				assert.Equal(t, "Hello, BENJAMIN", string(output))
+			}
+		})
+
+		assert.Less(t, actual, uint64(maxBytesPerCall))
+	}
+}
+
+func TestKeepsFunctions_callback(t *testing.T) {
+	manifest := manifest("host_multiple.wasm")
+
+	var plugin *Plugin
+	var inner string
+	hostFunctions := callbackHostFunctions(&plugin, "say_purple", &inner)
+
+	var ok bool
+	if plugin, ok = pluginInstance(t, manifest, hostFunctions...); ok {
+		defer plugin.Close(context.Background())
+
+		actual := bytesPerCall(func() {
+			exit, _, err := plugin.Call("say_green", []byte(`{"name":"outer"}`))
+			assertCall(t, err, exit)
+		})
+
+		assert.Less(t, actual, uint64(maxBytesPerCall))
+	}
+}
+
+// callbackHostFunctions returns the host functions of host_multiple.wasm. If
+// export is not empty, the green one calls it on plugin before it returns.
+func callbackHostFunctions(plugin **Plugin, export string, inner *string) []HostFunction {
+	nested := false
+
+	message := func(name string, prefix string, callback bool) HostFunction {
+		return NewHostFunctionWithStack(
+			name,
+			func(ctx context.Context, p *CurrentPlugin, stack []uint64) {
+				input, err := p.ReadString(stack[0])
+				if err != nil {
+					panic(err)
+				}
+
+				if callback && export != "" && !nested {
+					nested = true
+					_, output, err := (*plugin).CallWithContext(ctx, export, []byte(`{"name":"inner"}`))
+					nested = false
+					if err != nil {
+						panic(err)
+					}
+					*inner = string(output)
+				}
+
+				offset, err := p.WriteString(prefix + input)
+				if err != nil {
+					panic(err)
+				}
+
+				stack[0] = offset
+			},
+			[]ValueType{ValueTypePTR},
+			[]ValueType{ValueTypePTR},
+		)
+	}
+
+	return []HostFunction{
+		message("hostGreenMessage", "green:", true),
+		message("hostPurpleMessage", "purple:", false),
+	}
+}
+
+// callbackOutput calls export on its own, with no callback.
+func callbackOutput(t *testing.T, export string, input string) string {
+	var plugin *Plugin
+	var inner string
+
+	var ok bool
+	if plugin, ok = pluginInstance(t, manifest("host_multiple.wasm"), callbackHostFunctions(&plugin, "", &inner)...); ok {
+		defer plugin.Close(context.Background())
+
+		exit, output, err := plugin.Call(export, []byte(input))
+		if assertCall(t, err, exit) {
+			return string(output)
+		}
+	}
+
+	return ""
+}
+
+// The outer and the inner input differ in length. With equal inputs a
+// re-entered function leaves the same stack behind and nothing shows.
+func testCallback(t *testing.T, export string) {
+	outerInput := `{"name":"the outer call, which has a much longer name"}`
+	expectedOuter := callbackOutput(t, "say_green", outerInput)
+	expectedInner := callbackOutput(t, export, `{"name":"inner"}`)
+
+	var plugin *Plugin
+	var inner string
+	hostFunctions := callbackHostFunctions(&plugin, export, &inner)
+
+	var ok bool
+	if plugin, ok = pluginInstance(t, manifest("host_multiple.wasm"), hostFunctions...); ok {
+		defer plugin.Close(context.Background())
+
+		for i := 0; i < 3; i++ {
+			inner = ""
+			exit, output, err := plugin.Call("say_green", []byte(outerInput))
+
+			if assertCall(t, err, exit) {
+				assert.NotEmpty(t, expectedOuter)
+				assert.Equal(t, expectedOuter, string(output))
+				assert.Equal(t, expectedInner, inner)
+			}
+		}
+	}
+}
+
+func TestCallback_sameExport(t *testing.T) {
+	testCallback(t, "say_green")
+}
+
+func TestCallback_otherExport(t *testing.T) {
+	testCallback(t, "say_purple")
+}
+
+func TestCallAfterFail(t *testing.T) {
+	manifest := manifest("fail.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		for i := 0; i < 3; i++ {
+			exit, _, err := plugin.Call("run_test", []byte{})
+
+			assert.Equal(t, uint32(1), exit)
+			assert.EqualError(t, err, "Some error message")
+		}
+	}
+}
+
+func TestCallAfterUnknownFunction(t *testing.T) {
+	manifest := manifest("count_vowels.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		for i := 0; i < 3; i++ {
+			_, _, err := plugin.Call("missing", []byte("hello world"))
+			assert.EqualError(t, err, "unknown function: missing")
+			assert.False(t, plugin.FunctionExists("missing"))
+			assert.True(t, plugin.FunctionExists("count_vowels"))
+
+			exit, output, err := plugin.Call("count_vowels", []byte("hello world"))
+			if assertCall(t, err, exit) {
+				assert.Contains(t, string(output), `"count":3`)
+			}
+		}
+	}
+}
+
+func TestCallAfterHostPanic(t *testing.T) {
+	manifest := manifest("host.wasm")
+
+	fail := true
+	mult := NewHostFunctionWithStack(
+		"mult",
+		func(ctx context.Context, plugin *CurrentPlugin, stack []uint64) {
+			if fail {
+				panic("host function failed")
+			}
+
+			a := DecodeI32(stack[0])
+			b := DecodeI32(stack[1])
+
+			stack[0] = EncodeI32(a * b)
+		},
+		[]ValueType{ValueTypePTR, ValueTypePTR},
+		[]ValueType{ValueTypePTR},
+	)
+
+	if plugin, ok := pluginInstance(t, manifest, mult); ok {
+		defer plugin.Close(context.Background())
+
+		_, _, err := plugin.Call("run_test", []byte{})
+		assert.ErrorContains(t, err, "host function failed")
+
+		fail = false
+		exit, output, err := plugin.Call("run_test", []byte{})
+
+		if assertCall(t, err, exit) {
+			assert.Equal(t, "42 x 2 = 84", string(output))
+		}
+	}
+}
+
+func TestCallAfterClose(t *testing.T) {
+	manifest := manifest("count_vowels.wasm")
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		exit, _, err := plugin.Call("count_vowels", []byte("hello world"))
+		assertCall(t, err, exit)
+
+		plugin.Close(context.Background())
+
+		_, _, err = plugin.Call("count_vowels", []byte("hello world"))
+		assert.EqualError(t, err, "module is closed")
+	}
+}
+
+func TestInstancesInGoroutines(t *testing.T) {
+	ctx := context.Background()
+	manifest := manifest("count_vowels.wasm")
+
+	compiled, err := NewCompiledPlugin(ctx, manifest, PluginConfig{
+		EnableWasi: true,
+	}, []HostFunction{})
+	if err != nil {
+		t.Fatalf("Could not create plugin: %v", err)
+	}
+	defer compiled.Close(ctx)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			plugin, err := compiled.Instance(ctx, wasiPluginConfig())
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer plugin.Close(ctx)
+
+			for i := 0; i < 200; i++ {
+				_, output, err := plugin.Call("count_vowels", []byte("hello world"))
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !strings.Contains(string(output), `"count":3`) {
+					errs <- fmt.Errorf("unexpected output: %s", output)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Error(err)
+	}
 }
