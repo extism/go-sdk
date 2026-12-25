@@ -698,6 +698,32 @@ func TestVar(t *testing.T) {
 
 }
 
+// Overwriting an existing var must not count the value being replaced
+// towards MaxVarBytes.
+func TestVarOverwrite(t *testing.T) {
+	manifest := manifest("var.wasm")
+	// One entry for key "a" with a 4-byte value is accounted as 45 bytes
+	// (40 bytes overhead + 1-byte key + 4-byte value), so one fits but two don't.
+	manifest.Memory = &ManifestMemory{MaxVarBytes: 60}
+
+	if plugin, ok := pluginInstance(t, manifest); ok {
+		defer plugin.Close(context.Background())
+
+		plugin.Var["a"] = uintToLEBytes(10)
+
+		// The plugin doubles "a", replacing it with a value of the same size.
+		exit, _, err := plugin.Call("run_test", []byte{})
+
+		if assertCall(t, err, exit) {
+			actual := uintFromLEBytes(plugin.Var["a"])
+			expected := uint(20)
+
+			assert.Equal(t, expected, actual)
+		}
+	}
+
+}
+
 func TestNoVars(t *testing.T) {
 	manifest := manifest("var.wasm")
 	manifest.Memory = &ManifestMemory{MaxVarBytes: 0}
