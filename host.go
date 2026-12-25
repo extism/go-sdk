@@ -535,15 +535,19 @@ func varSet(ctx context.Context, m api.Module, nameOffset uint64, valueOffset ui
 
 	cp.Free(valueOffset)
 
-	// Calculate size including current key/value
+	// Calculate the size the store would have after this write. An existing
+	// entry for name is skipped because it is about to be replaced.
 	size := int(unsafe.Sizeof([]byte{})+unsafe.Sizeof("")) + len(name) + len(value)
 	for k, v := range plugin.Var {
+		if k == name {
+			continue
+		}
 		size += len(k)
 		size += len(v)
 		size += int(unsafe.Sizeof([]byte{}) + unsafe.Sizeof(""))
 	}
 
-	if size >= int(plugin.MaxVarBytes) && valueOffset != 0 {
+	if size >= int(plugin.MaxVarBytes) {
 		panic("Variable store is full")
 	}
 
